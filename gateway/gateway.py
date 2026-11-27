@@ -9,19 +9,43 @@ MODEL = os.environ.get("NPC_MODEL", "qwen-npc")
 LOG = os.path.expanduser("~/npc/decisions.jsonl")
 PORT = int(os.environ.get("NPC_PORT", "8787"))
 
+LINE_CN = {
+    "cover_tank": "盖上，别出来。",
+    "guard_child": "别乱跑，跟着我。",
+    "watch": "我盯着它。",
+    "open_light": "灯开着，看得清。",
+    "call_family": "你们都过来。",
+    "check_room": "我四处看看。",
+    "take_item": "这东西先收起来。",
+    "lock_room": "把门锁上。",
+}
+
 DESC = {
     "watch": "走到鱼缸前盯着看（那几秒谁在客厅动手都会被看见）",
     "guard_child": "把女儿抱在身边，两人一直待在同一间屋",
     "cover_tank": "拿毯子把鱼缸围起来（念力被削弱）",
-    "open_light": "把黑着的房间灯打开（黑暗加成失效）",
+    "open_light": "把黑着的房间灯打开（黑暗加成失效）；说你这一间就只亮这一间，说「全打开/都打开」就会真的点亮三间",
     "call_family": "把另一个房间的家人叫过来（这间不再独处）",
     "check_room": "去另一个房间看看（自己离开当前房间）",
+    "take_item": "把这屋里的一个东西收起来（玩家 8 秒内点不到它）；它老用念力时，优先收遥控器、皮球这类能挪的东西",
+    "lock_room": "把这间房的门锁上（玩家 6 秒内对这间房用不了念力和幻觉）",
 }
 
 ACTIONS_BY_NPC = {
-    "mia": ["cover_tank", "watch", "check_room"],
-    "anna": ["guard_child", "open_light", "call_family", "watch", "check_room"],
-    "mike": ["open_light", "call_family", "check_room", "watch"],
+    "mia": ["cover_tank", "watch", "take_item", "check_room"],
+    "anna": ["guard_child", "open_light", "call_family", "watch", "take_item", "lock_room", "check_room"],
+    "mike": ["open_light", "call_family", "check_room", "watch", "take_item", "lock_room"],
+}
+
+REASON_CN = {
+    "cover_tank": "鱼缸那边又在动，先盖住",
+    "guard_child": "孩子在旁边，先护住",
+    "watch": "盯着它，别让它再动",
+    "open_light": "太黑了，开灯看清",
+    "call_family": "一个人不敢待，把人叫齐",
+    "check_room": "屋里没什么动静，先看看别处",
+    "take_item": "它总动这东西，先收走",
+    "lock_room": "先把门锁上，别让它进来",
 }
 
 PERSONA = {
@@ -35,8 +59,17 @@ SYSTEM = """你在演这家人里的一个人，住在这套房子里。客厅�
 只能从给定动作里选一个。原则：
 - 尽量别重复最近一次用过的动作（除非新发生的事更严重）。
 - 事情越具体（亲眼看见东西自己动），越要选能当场阻止它的动作。
+- 快照里的 memory 记的是「那个东西对你用过几次念力/幻觉/声音」，most 是它对你用得最多的那招。
+- 如果你已经吃过某招好几次（memory 里那个数最大，且 most 就是它），可以 take_item 把屋里能吓人的东西收起来，或者 lock_room 把门锁上——这两招是防它，不是躲。
+- 看到 memory 时先想一件事：它最常用哪招（most）。
+  · most 是 tk（总动东西）→ 优先 take_item，把能挪的东西收起来；没有可收的就 lock_room。
+  · most 是 illu（总让你看见东西）→ 优先 open_light 或 lock_room；盖鱼缸布只在它确实是鱼缸那边出事时用。
+  · most 是 voice（总出声）→ 优先 call_family 或 check_room，别一个人待着。
 - check_room 是最后手段：实在想不出别的才选它。
 - 事情和鱼缸直接相关（水晃、缸里有动静、看见它在动）时，优先 cover_tank 或 watch。
+- 快照里的 left 是本局剩余秒数；others 是另外两个人（在哪个房间、戒备多少、是不是已经怕到底）；objs 是这间屋里能挪动的东西，moved=true 表示这一局真的被动过。
+- take_item 只有在 objs 里存在 moved=true 的东西时才能选；没有就别选它，否则等于空喊。
+- reason 只写眼前这件具体事（例："它刚动了遥控器，先收走"），不要写自我怀疑、做梦、是不是在鱼缸里这类感慨。
 只输出 JSON，不要多余文字。"""
 
 SCHEMA_BASE = {
@@ -59,6 +92,12 @@ FEWSHOT = [
     {"role": "assistant", "content": json.dumps({"npc": "mike", "action": "call_family", "line": "都到客厅来。", "reason": "一个人不敢待，把人叫齐"}, ensure_ascii=False)},
     {"role": "user", "content": json.dumps({"me": "mike", "round": 6, "happened": "这已经是第三次电视自己开了，客厅只有他", "last": ["watch", "watch"]}, ensure_ascii=False)},
     {"role": "assistant", "content": json.dumps({"npc": "mike", "action": "open_light", "line": "灯全打开。", "reason": "想看清是什么在动"}, ensure_ascii=False)},
+    {"role": "user", "content": json.dumps({"me": "anna", "round": 5, "happened": "遥控器又自己动了", "state": {"room": 0, "alone": False, "guard": 2},
+        "memory": {"tk": 4, "illu": 1, "voice": 0, "most": "tk"}, "last": ["open_light"]}, ensure_ascii=False)},
+    {"role": "assistant", "content": json.dumps({"npc": "anna", "action": "take_item", "line": "把这东西收起来。", "reason": "它老是动遥控器，先收走"}, ensure_ascii=False)},
+    {"role": "user", "content": json.dumps({"me": "mike", "round": 6, "happened": "卧室的门自己开了，只有他一个人在里面", "state": {"room": 2, "alone": True, "guard": 3},
+        "memory": {"tk": 2, "illu": 3, "voice": 1, "most": "illu"}, "last": ["watch", "open_light"]}, ensure_ascii=False)},
+    {"role": "assistant", "content": json.dumps({"npc": "mike", "action": "lock_room", "line": "门锁上。", "reason": "一个人待着，先把门锁了"}, ensure_ascii=False)},
 ]
 
 
@@ -85,8 +124,11 @@ def decide(snap):
     schema["properties"]["action"]["enum"] = enum
 
     sysmsg = SYSTEM + "\n你是谁：" + PERSONA[npc] + "\n可用动作：\n" + "\n".join(f"- {a}：{DESC[a]}" for a in allowed)
-    user = {"me": npc, "round": snap.get("round"), "happened": snap.get("happened", ""),
-            "state": snap.get("state", {}), "last": last, "hint": "别重复最近的动作" if last else ""}
+    user = {"me": npc, "round": snap.get("round"), "left": snap.get("left"),
+            "happened": snap.get("happened", ""),
+            "state": snap.get("state", {}), "memory": snap.get("memory") or {},
+            "others": snap.get("others") or [], "objs": snap.get("objs") or [],
+            "last": last, "hint": "别重复最近的动作" if last else ""}
     msgs = [{"role": "system", "content": sysmsg}] + FEWSHOT + [{"role": "user", "content": json.dumps(user, ensure_ascii=False)}]
 
     out, ms = ollama_chat(msgs, schema)
@@ -96,7 +138,9 @@ def decide(snap):
         alts = [a for a in allowed if a != last[-1]]
         if alts:
             out["action"] = alts[0]
-            out["reason"] = (out.get("reason") or "") + "（换个动作）"
+            # 换了动作就必须换台词：否则面板里会出现"抱紧孩子 + 看看有没有异常"这种对不上的组合
+            out["line"] = LINE_CN.get(alts[0], out.get("line") or "")
+            out["reason"] = REASON_CN.get(out["action"], out.get("reason") or "")
 
     if out.get("action") not in allowed:
         out["action"] = allowed[0]

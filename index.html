@@ -320,7 +320,9 @@ function freshMeta(){
   return { v:2, scare:0, ep:0, cover:0, organs:{brain:1,eyes:0,throat:0}, confirmed:{mike:0,anna:0,mia:0},
            rounds:0, tips:{}, gift:false, done:false, mute:false, hits:0, total:0,
            treeSeen:0, cleared:0, bgm:1, sfx:1, vol:1, helpSeen:0, reduceFlash:0,
-           ai:1 };   // G17②：AI 家人默认开；旧存档 Object.assign 补默认，未定义也按开处理（0=关）
+           ai:1,
+           // G33：家人记忆——你用过几次念力/幻觉/声音，跨局保留，只给 AI 看、不参与任何计分
+           mem:{ mike:{tk:0,illu:0,voice:0}, anna:{tk:0,illu:0,voice:0}, mia:{tk:0,illu:0,voice:0} } };
 }
 function loadMeta(){
   try{
@@ -333,6 +335,10 @@ function loadMeta(){
         m.organs=Object.assign(base.organs, (o.organs&&typeof o.organs==='object')?o.organs:{});
         m.confirmed=Object.assign(base.confirmed, (o.confirmed&&typeof o.confirmed==='object')?o.confirmed:{});
         m.tips=Object.assign({}, (o.tips&&typeof o.tips==='object')?o.tips:{});
+        { const d={tk:0,illu:0,voice:0}; m.mem={};   // G33：老存档没有 mem，逐人补默认
+          for(const id of ['mike','anna','mia']){
+            const src=(o.mem&&o.mem[id]&&typeof o.mem[id]==='object')?o.mem[id]:{};
+            m.mem[id]=Object.assign({},d,src); } }
         return m;
       }
     }
@@ -374,6 +380,7 @@ function newRound(opt){
     brokenLines:[],                     // R07：同局盯缸台词不重复，跨局重新洗牌
     aiLog:[],                           // G17④：最近决策（环形 20 条，最近 3 条作为下一次请求的 last）
     door:[false,false],                 // G08②：两扇门（0 客厅↔厨房 / 1 厨房↔走廊），同时最多一扇关
+    lockUntil:[0,0,0],                  // G33：AI 锁门到期时刻（挂 G.t，0=没锁），到期自动失效
     doorAnim:[0,0], doorSide:[1,1],     // G09③：关门动画进度 0→1（0.25 秒满宽收到 0）与贴住哪一侧（+1 右 / -1 左）
     doorLongTip:false,                  // G09②：整局第一次关门的长提示只发一次
     calledOnce:false,                   // G10⑥：叫人来每局一次
@@ -381,7 +388,7 @@ function newRound(opt){
     duoKill:false,                      // G15-A：同招命中两人合并反馈，每局一次
     holdPending:!!(S&&S.holdPending),    // G15-B：坐实安娜发生在上一局，跨 newRound 保留到 startRound 消费
     holdT:0,                            // G15-B：抱娃墙剩余秒数
-    objs: C.OBJECTS.map(o=>({...o, hx:o.x, hy:o.y, cool:0, lift:0})),
+    objs: C.OBJECTS.map(o=>({...o, hx:o.x, hy:o.y, cool:0, lift:0, stashUntil:0, touched:0})),   // G33：stashUntil = 收起到期时刻（挂 G.t 单调时钟，0=没被收）
     npcs: NPC_DEF.map(d=>({ def:d, id:d.id, name:d.name, spot:0, room:d.spots[0].room, x:0, y:0,
       guard:0, calm:0, broken:false, used:{tk:0,illu:0,voice:0}, mark:null,
       c0:null,   // R01 8.4：起手那一刻的防备（补招判定用），每局 newRound 重置
@@ -398,6 +405,15 @@ function newRound(opt){
 function placeNpc(n,i){
   n.spot=i; const p=n.def.spots[i];
   n.room=p.room; n.x=p.x+rnd(-6,6); n.y=p.y+rnd(-3,3);
+}
+function pickSpotCross(n){   // G44：只选「别的房间」的站位
+  const sp=n.def.spots;
+  const idx=sp.map((s,i)=>i).filter(i=>i!==n.spot && sp[i] && sp[i].room!==n.room);
+  if(!idx.length) return pickSpot(n);
+  let tot=0; for(const i of idx) tot+=sp[i].w;
+  let r=Math.random()*tot;
+  for(const i of idx){ r-=sp[i].w; if(r<=0) return i; }
+  return idx[idx.length-1];
 }
 function pickSpot(n){      // 按权重换一个位置（不选当前的）
   const sp=n.def.spots; let tot=0;
@@ -420,11 +436,24 @@ function walkK(t,dur){
   if(t>=dur-e) return 1-m*e*easeInOutQuadInt((dur-t)/e)/dur;
   return m*(e*0.5+(t-e))/dur;
 }
-function startWalk(n,i,to){
+function startWalk(n,i,to,direct){
   if(n.broken && !(to&&to.fish)) return;        // G07：盯缸的人站定不动；G08①：唯独盯缸走位允许动一次
   // 改道从当前可见房间出发，逻辑 room 可能已在上次起步时先更新。
   let oldRoom=n.room;
   if(to) oldRoom=roomOf(n.x);
+  // G37：隔着一间房时，先真的走进中间那间，再接着走——别一个淡出淡入就横穿厨房
+  // 注意：这条对"被叫过去"（有 to）和"自己溜达/查房"（只有 spot 下标）都要生效
+  const pTgt = to || (i>=0 ? n.def.spots[i] : null);
+  if(!direct && pTgt && !pTgt.fish && Math.abs(pTgt.room-oldRoom)>1){
+    const mid=oldRoom+(pTgt.room>oldRoom?1:-1), rm=C.ROOMS[mid];
+    const towardRight=pTgt.room>oldRoom;
+    let mi=n.def.spots.findIndex(s=>s&&s.room===mid);
+    const midTo = mi>=0
+      ? {room:mid, x:n.def.spots[mi].x, y:n.def.spots[mi].y, fish:false, midHop:1}
+      : {room:mid, x:towardRight?rm.x+rm.w-96:rm.x+96, y:clamp(pTgt.y,472,606), fish:false, midHop:1};
+    n.walkNext = to ? {to:to} : {spot:i};
+    return startWalk(n, mi, midTo, true);
+  }
   const p=to||n.def.spots[i];
   const tx=p.x+rnd(-6,6), ty=p.y+rnd(-3,3);
   const same=p.room===oldRoom;
@@ -460,7 +489,7 @@ function startWalk(n,i,to){
       n.walk.run=true;                                 // G16⑥：被叫过去是奔跑
     }
   }
-  if(to&&!to.fish) n.walk.called=true;
+  if(to&&!to.fish && !to.midHop) n.walk.called=true;
   n.gaitT=0;
 }
 // G26b：只有跨房那一段（phase out / approach / in）算“抓不住”；
@@ -517,7 +546,7 @@ function tip(s,dur,id){
 }
 // G05：关键提示 = 首次长文案必达（alert 戒备说明 / comboFail / broken / afterConfirm）。
 // 不受每局 2 条预算、不被队列挤压、不被「第三局起不弹新提示」挡住；显示后仍写 M.tips，跨局只首显一次。
-const KEY_TIPS={alert:1,comboFail:1,broken:1,afterConfirm:1,door:1,guard1:1,guard2:1,witnessFirst:1,harvest:1};  // G09②⑩：关门与 1/2 格戒备提示必达，不受 2 条预算/第三局限制；harvest = 进入收割期必达
+const KEY_TIPS={alert:1,comboFail:1,broken:1,afterConfirm:1,door:1,guard1:1,guard2:1,witnessFirst:1,harvest:1,calledIgnore:1};  // G09②⑩：关门与 1/2 格戒备提示必达，不受 2 条预算/第三局限制；harvest = 进入收割期必达
 function tipOnce(id,s,dur){
   if(S.tutorial||M.tips[id]) return;                               // 教学局只走教学那两句；看过不再弹
   if((S.hint&&S.hint.id===id)||S.hintQ.some(q=>q.id===id)) return;
@@ -530,7 +559,7 @@ function tipOnce(id,s,dur){
   }
   // 关键提示：直接显示、顶掉当前条、不进队列、不占预算；文案仍走「首次长文案 / 第二局起短词」的原有口径
   const first=FIRST_ABILITY_HINTS[id] && !M.tips[id];
-  const short=!S.tutorial && M.rounds>0 && !first && id!=='harvest';   // 收割期说明每次都要完整句子，不吃短词
+  const short=!S.tutorial && M.rounds>0 && !first && id!=='harvest' && id!=='calledIgnore';   // 收割期说明每次都要完整句子，不吃短词
   showHint({text:first?FIRST_ABILITY_HINTS[id]:short?(SHORT_HINTS[id]||s):s,t:short?2.5:(dur||6),age:0,id});
 }
 
@@ -572,6 +601,8 @@ function scare(n,ab,capture){
   if(allFear3()) gain *= C.PANIC_MULT;
 
   S.scare+=gain; S.direct+=gain; S.hits++;
+  // G33：记忆只记「这招对他用过几次」，不参与计分、不影响衰减
+  if(M.mem && M.mem[n.id] && M.mem[n.id][ab]!==undefined) M.mem[n.id][ab]++;
 
   // G07 前置：已坐实的人不再涨戒备（怀疑已定案，提防没有意义）；否则三人都坐实后会被打崩，收入断流、学满永远达不到
   if(!isConfirmed(n)){ n.guard=Math.min(C.GUARD_MAX,g0+1); n.calm=0; }
@@ -735,7 +766,7 @@ function tutAdvance(){
   else if(S.tutHits>=C.TUTORIAL_HITS){ S.tutTarget=null; S.endTimer=2.4; }
 }
 function tkHit(o,mode){
-  o.cool=C.OBJ_CD*cdMult('tk'); o.lift=0.45;
+  o.cool=C.OBJ_CD*cdMult('tk'); o.lift=0.45; o.touched=G.t;   // G35：这局被动过（收东西只收动过的）
   if(mode==='drop'){ sfx.thud(); dust(o.x,o.y+12); } else sfx.poke();
   beam(o.x,o.y,'tk');
   const room=roomOf(o.x); o.room=room;
@@ -770,6 +801,7 @@ function lampToggle(o){
 function castIllu(x,y){
   if(S.cd.illu>0){ sfx.deny(); return; }             // R07：冷却读数在能力槽，不再往场景飘字
   S.cd.illu=AB.illu.cd*cdMult('illu');
+  if(S.lockUntil[roomOf(x)]>0 && G.t<S.lockUntil[roomOf(x)]){ floater(x,y-30,'门锁着，看不见',COL.sub,1.0); sfx.deny(); S.cd.illu=0; return; }   // G34
   const target=illuTarget(x,y);
   const ex=target?target.x:x, ey=target?headY(target)+20:y;
   beam(ex,ey,'illu');
@@ -824,6 +856,36 @@ function callOver(room,x,y){
   startWalk(best,si,to);
   best.dwell=C.CALL_APPROACH+C.CALL_FADE_OUT+C.CALL_FADE_IN+rnd(C.TRANSFER_MIN,C.TRANSFER_MAX);
   return best;
+}
+function callFamily(room,x,y){
+  // G37：AI 的"把大家叫来"要真的叫到人；戒备 ≥2 的人仍按规则装作没听见
+  if(S.tutorial) return 0;
+  const rm=C.ROOMS[room];
+  // 先把要叫的人挑出来，再按人数均分站位，避免两个人挤在同一个点上
+  const list=[];
+  for(const n of S.npcs){
+    if(n.room===room || n.broken || n.walking) continue;
+    if(n.guard>=C.CALL_IGNORE_GUARD){ floater(n.x,headY(n)-56,n.def.name+'装作没听见',COL.guard[1],1.6,true,'戒备太高，稍等一下');
+      tipOnce('calledIgnore','戒备太高的时候，他会怀疑声音的真实性——戒备 2 格以上的人会假装听不见',9); continue; }
+    const sp=n.def.spots;
+    let si=-1;
+    for(let i=0;i<sp.length;i++) if(sp[i].room===room && (si<0||Math.abs(sp[i].x-x)<Math.abs(sp[si].x-x))) si=i;
+    list.push({n,si});
+  }
+  const k=list.length;
+  // 以所有人的落点平均值为中心再拉开间距：否则各自「就近」会互相挤到一起
+  const bases=list.map(it=> it.si>=0 ? {x:it.n.def.spots[it.si].x, y:it.n.def.spots[it.si].y}
+                                     : {x:clamp(x,rm.x+60,rm.x+rm.w-60), y:clamp(y,472,606)});
+  const cx = bases.length ? bases.reduce((s,b)=>s+b.x,0)/bases.length : x;
+  list.forEach((it,idx)=>{
+    const {n,si}=it;
+    const dx = k<=1 ? 0 : (idx-(k-1)/2)*64;
+    const to={room, x:clamp(cx+dx, rm.x+56, rm.x+rm.w-56), y:clamp(bases[idx].y,472,620)};
+    startWalk(n,si,to);
+    n.dwell=C.CALL_APPROACH+C.CALL_FADE_OUT+C.CALL_FADE_IN+rnd(C.TRANSFER_MIN,C.TRANSFER_MAX);
+  });
+  if(k===0) floater(x,y-70,'他们都没过来',COL.dim,1.6,true,'两个人都戒备着，装作没听见');
+  return k;
 }
 function arriveCalled(n){
   // G07 前置：已坐实的人不再涨戒备（同上）
@@ -928,7 +990,10 @@ function updateRound(dt){
   // G15-B：坐实后的 12 秒抱娃墙也并入这套跟随/解除逻辑（追加，不替换戒备触发）
   const anna=S.npcs.find(q=>q.id==='anna'), mia=S.npcs.find(q=>q.id==='mia');
   if(anna && mia){
-    if(!anna.broken && !mia.broken && (anna.guard>=C.CALL_IGNORE_GUARD || S.holdT>0)){
+    // G43：起抱要求同房（人不在跟前不能凭空抱起）；已经在抱的继续跟着走，不因为房间不同被抖掉
+    // G43：条件=「这一局本来就该抱」（戒备够 / 抱娃墙在计时）。起抱要同房；已经在抱的让她跟着走
+    const wantHold = (anna.guard>=C.CALL_IGNORE_GUARD || S.holdT>0);
+    if(!anna.broken && !mia.broken && wantHold && (anna.carrying || anna.room===mia.room)){
       if(!anna.carrying && !S.carrySaid){
         anna.carrying=true; S.carrySaid=true;
         say(anna,'别乱跑，跟紧我。',1.8);
@@ -983,7 +1048,10 @@ function updateRound(dt){
       }else{                                                // 新房间：从门口淡入走向目标点
         n.x=w.x0+(w.x1-w.x0)*k; n.y=w.y0+(w.y1-w.y0)*k+bob; n.fade=kl;
       }
-      if((w.phase==='same'||w.phase==='in')&&w.t>=w.dur){ n.x=w.x1; n.y=w.y1; n.fade=1; n.walking=false; n.walk=null; n.gait=0; if(w.called) arriveCalled(n); }
+      if((w.phase==='same'||w.phase==='in')&&w.t>=w.dur){ n.x=w.x1; n.y=w.y1; n.fade=1; n.walking=false; n.walk=null; n.gait=0;
+        if(n.walkNext){ const nx=n.walkNext; n.walkNext=null;
+          if(nx.to) startWalk(n,n.spot,nx.to); else startWalk(n,nx.spot); }
+        else if(w.called) arriveCalled(n); }
     }
     // R05 1.2-1：可坐实「由假转真」那一刻，播一声很轻的叮（复用现有 sfx.tick，不新增音频文件）
     const rdy=canConfirm(n);
@@ -1117,6 +1185,12 @@ function paintBg(){
 function drawDoors(c){
   if(!S || !S.door) return;
   for(let di=0;di<DOORS.length;di++){
+    const d0=DOORS[di];
+    // G33b：被 AI 锁住的房间，门框上挂一把小黄锁（6 秒）
+    if(S.lockUntil && ((S.lockUntil[di]>0&&G.t<S.lockUntil[di]) || (S.lockUntil[di+1]>0&&G.t<S.lockUntil[di+1]))){
+      const lx=Math.round((d0.x-d0.w/2)/4)-2, ly=Math.round(d0.y/4)+6;
+      R(c,lx,ly+3,6,5,'#e5c06c'); R(c,lx+1,ly,4,3,'#e5c06c'); R(c,lx+2,ly+4,2,3,'#3a2c14');
+    }
     if(!S.door[di]) continue;
     const d=DOORS[di];
     const x=Math.round((d.x-d.w/2)/4), y=Math.round(d.y/4), w=Math.round(d.w/4), h=Math.round(d.h/4);
@@ -1492,7 +1566,11 @@ function renderWorld(t,o){
   for(const ob of S.objs) list.push([ob.kind==='lamp'?-1:(S.drag&&S.drag.o===ob?9999:ob.y+6),0,ob]);
   for(const n of S.npcs) list.push([n.y+30,1,n]);
   list.sort((p,q)=>p[0]-q[0]);
-  for(const e of list){ if(e[1]) drawNpc(c,e[2],t); else drawObj(c,e[2],t); }
+  for(const e of list){ if(e[1]) drawNpc(c,e[2],t);
+    else { const _o=e[2], st=_o.stashUntil>0 && G.t<_o.stashUntil;   // G34：到点自动恢复（原先误用倒计时，永不恢复）
+      if(st) c.globalAlpha=0.35;
+      drawObj(c,_o,t);
+      if(st){ c.globalAlpha=1; R(c,Math.round(_o.x/4)-4,Math.round(_o.y/4)-9,9,2,'#e5c06c'); } } }
   // 光：先压一层夜色；开着灯的房间再补一团暖光，关了就沉进冷蓝
   for(let i=0;i<3;i++){
     const r=C.ROOMS[i], x0=r.x/4, w=r.w/4;
@@ -1684,9 +1762,13 @@ function aiProbe(proto,host){
   once();                                                          // 全程异步，不阻塞渲染与帧循环
 }
 /* ---------- G17④：6 秒一次决策（只问最该有反应的人，3 秒超时静默降级） ---------- */
-const AI_ACTIONS=['cover_tank','guard_child','watch','open_light','call_family','check_room'];
+const AI_ACTIONS=['cover_tank','guard_child','watch','open_light','call_family','check_room','take_item','lock_room'];
+// G33：面板里给玩家看中文，不再直接显示内部动作名
+const AI_ACTION_CN={cover_tank:'盖上鱼缸布',guard_child:'抱紧孩子',watch:'盯着鱼缸',open_light:'开灯',
+                    call_family:'把大家叫来',check_room:'四处查看',take_item:'收起一件东西',lock_room:'把门锁上'};
 function aiPickTarget(){
-  const pool=S.npcs.filter(n=>!n.broken&&!n.hidden);
+  // G38：正在走路的人不接新决策——否则刚被「把大家叫来」喊动身的人，会被下一轮 AI 改道（看起来像没来）
+  const pool=S.npcs.filter(n=>!n.broken&&!n.hidden&&!n.walking);
   pool.sort((a,b)=> (b.guard-a.guard) || ((b.scaredAt||-1)-(a.scaredAt||-1)) || (a.id<b.id?-1:(a.id>b.id?1:0)));
   return pool[0]||null;
 }
@@ -1696,27 +1778,49 @@ function aiHappened(n){
   return `第 ${M.rounds+1} 次清醒，${C.ROOMS[n.room].name}里${n.guard>=2?'有人很警惕':'暂时安静'}`;
 }
 function aiSnapshot(n){
-  return { me:n.id, round:M.rounds+1, happened:aiHappened(n),
+  const mem=(M.mem&&M.mem[n.id])||{tk:0,illu:0,voice:0};   // G33：他记得你常用哪招
+  const memTop=['tk','illu','voice'].sort((a,b)=>(mem[b]||0)-(mem[a]||0))[0];
+  return { me:n.id, round:M.rounds+1, left:Math.round(S.time), happened:aiHappened(n),
+          memory:{ tk:mem.tk||0, illu:mem.illu||0, voice:mem.voice||0, most:memTop },
     state:{ room:n.room, alone:npcsInRoom(n.room).filter(q=>!q.hidden).length<=1, guard:n.guard,
             seen:!!S.witness, scared:!!(n.broken||n.react>0||n.scaredAt>=0) },
+    others:S.npcs.filter(q=>q!==n).map(q=>({id:q.id, room:q.room, guard:q.guard, scared:!!(q.broken||q.scaredAt>=0)})),
+    objs:S.objs.filter(o=>o.room===n.room&&o.kind!=='lamp').map(o=>({kind:o.kind, moved:(o.touched||0)>0})),
     last:(S.aiLog||[]).slice(-3).map(e=>e.action) };
 }
 function aiExecute(n,action,line,reason,ms){
   if(AI_ACTIONS.indexOf(action)<0||!S||S.over) return false;
+  if(n.walking) return false;   // G38b：回包可能比出发晚——正在走路就别再改道，等他到了再说
   // 六个动作全部复用已有行为；不碰 doConfirm / CONFIRM_POINTS / 门槛表 / 任何计分函数
   if(action==='cover_tank'){
     if(!M.cover){ M.cover=1; save(); floater(n.x,headY(n)-96,'鱼缸盖上了布',COL.sub,1.6); }
+    else { aiExecute(n,'check_room','我看看还有没有别的动静。','鱼缸已经盖着了',ms); return true; }  // G45：已经盖着就别原地空转，换个地方看
   }else if(action==='guard_child'){
     S.holdT=12;                             // G15-B 已有的抱娃墙计时器，下一帧走同一套抱起/解除逻辑
+    const mia=S.npcs.find(q=>q.id==='mia');   // G43：人不在跟前就先走过去，别把她瞬移过来
+    if(mia && !mia.broken && mia.room!==n.room) startWalk(n,-1,{room:mia.room, x:mia.x+34, y:mia.y});
   }else if(action==='watch'){
     if(!n.broken) breakDown(n);              // 已有的盯缸行为
   }else if(action==='open_light'){
     // 走「警觉的人自己开灯」那条已有路径；绝不调 lampToggle（它会 scare + 目击 + 教学推进）
-    if(!S.lit[n.room]) S.lit[n.room]=true;
+    // G42：台词说「全/都/所有」就真的把三间都点亮，否则只点自己这间——不许说一套做一套
+    if(/全|都|所有/.test(line||'')){ for(let i=0;i<S.lit.length;i++) S.lit[i]=true; }
+    else if(!S.lit[n.room]) S.lit[n.room]=true;
   }else if(action==='call_family'){
-    callOver(n.room,n.x,n.y);                // 已有的叫最近一个人来
+    callFamily(n.room,n.x,n.y);              // G37：叫所有人，不再只叫最近的一个
   }else if(action==='check_room'){
-    startWalk(n,pickSpot(n));                // 已有的随机换房走路
+    startWalk(n,pickSpotCross(n));           // G44：一定换到别的房间（原来可能只在原地挪个点）
+  }else if(action==='take_item'){
+    // G33：把他房间里的一个物件收起来 8 秒（吊灯收不了）
+    // G35：只收"这局你动过"的物件；一件都没动过就不收（否则玩家会觉得它在作弊）
+    const cand=S.objs.filter(o=>o.room===n.room && o.kind!=='lamp' && o.stashUntil<=0 && (o.touched||0)>0);
+    if(!cand.length) return aiExecute(n,'check_room','我四处看看。','屋里没什么动静，先看看别处',ms);   // G35b：动作改了，台词也要跟着改
+    if(cand.length){ const it=cand[(Math.random()*cand.length)|0]; it.stashUntil=G.t+8;
+      floater(it.x,it.y-44,'他把这东西收起来了',COL.sub,1.6); }
+  }else if(action==='lock_room'){
+    // G33：把这间房的门锁 6 秒，拖物件进出都会被拦
+    S.lockUntil[n.room]=G.t+6;
+    floater(n.x,headY(n)-70,'他把门锁上了，这屋够不着',COL.sub,1.6);
   }
   if(line) say(n,line,2.2);
   S.aiLog.push({who:n.id,action,line,reason,ms,t:Math.round(S.time*10)/10});
@@ -1756,20 +1860,32 @@ function aiPanelRows(){
 }
 function aiPanelOff(){ return M.ai===0?'AI 家人已关闭':(!AI.enabled?('AI 家人没连上，先用本地反应'+(AI.err?'（'+AI.err+'）':'')):''); }
 function drawAiPanel(c){
-  const w=680,h=330,x=(C.W-w)/2,y=(C.H-h)/2;
+  const w=680;
+  const off0=aiPanelOff(), rows0=off0?[]:aiPanelRows();
+  const h=Math.max(372, 96+Math.max(1,rows0.length)*66);   // G34：条数多时自动长高
+  const x=(C.W-w)/2,y=(C.H-h)/2;
   c.fillStyle='rgba(4,6,14,.86)'; c.fillRect(0,0,C.W,C.H);
   pbox(c,x,y,w,h,'#0f131e','#56608a',6);
   text(c,'他们的决定',x+w/2,y+38,24,COL.text,'center','900');
-  const off=aiPanelOff();
+  { const who=(S&&S.aiLog&&S.aiLog.length)?S.aiLog[S.aiLog.length-1].who:null;   // G33：记忆可视化
+    const mem=who&&M.mem&&M.mem[who]?M.mem[who]:null;
+    const nm=who?((NPC_DEF.find(d=>d.id===who)||{}).name||''):'';
+    if(mem) text(c,`${nm}记得：念力 ${mem.tk||0} · 幻觉 ${mem.illu||0} · 声音 ${mem.voice||0}`,
+                 x+w-22,y+24,11,COL.sub,'right','600'); }
+  const off=off0;
   if(off) text(c,off,x+w/2,y+150,18,COL.danger,'center','700');
   else{
-    const rows=aiPanelRows();
+    const rows=rows0;
     if(!rows.length) text(c,'还没有决定',x+w/2,y+150,16,COL.sub,'center','700');
     for(let i=0;i<rows.length;i++){
-      const r=rows[i], ry=y+72+i*47;
-      text(c,`${r.who} · ${r.action} · ${r.ms}ms`,x+30,ry,14,COL.ep,'left','700');
-      text(c,`“${r.line}”`,x+30,ry+20,13,COL.text,'left','600');
-      text(c,r.reason||'',x+300,ry+20,12,COL.sub,'left','600');
+      const r=rows[i], ry=y+74+i*66;
+      const wnm=(NPC_DEF.find(d=>d.id===r.who)||{}).name||r.who;   // G35：面板里用中文名
+      text(c,`${wnm} · ${AI_ACTION_CN[r.action]||r.action} · ${r.ms}ms`,x+30,ry,14,COL.ep,'left','700');
+      // G34：台词与理由都按列宽折行，长句不再压到右列
+      const L=wrapLines(c,'“'+String(r.line||'')+'”',256,13,'600').slice(0,2);
+      for(let k=0;k<L.length;k++) text(c,L[k],x+30,ry+21+k*17,13,COL.text,'left','600');
+      const R=wrapLines(c,String(r.reason||''),330,12,'600').slice(0,2);
+      for(let k=0;k<R.length;k++) text(c,R[k],x+300,ry+21+k*16,12,COL.sub,'left','600');
     }
   }
   text(c,'D 键关闭',x+w/2,y+h-24,12,COL.dim,'center','600');
@@ -1945,8 +2061,11 @@ function startRound(){
   // G15-B：上一局坐实了安娜 → 本局开头抱娃 12 秒（台词只这里说一次，后续计时不重复）
   if(S.holdPending){
     S.holdPending=false; S.holdT=12;
-    const anna=S.npcs.find(n=>n.id==='anna');
+    const anna=S.npcs.find(n=>n.id==='anna'), mia=S.npcs.find(n=>n.id==='mia');
     if(anna){ anna.carrying=true; S.carrySaid=true; say(anna,'别乱跑，跟紧我。',1.8); }
+    // G43b：开局这场「已经抱住了」是布景不是走路——把米娅直接放到安娜身边，省掉第一次见面就跨房瞬移
+    if(anna&&mia&&!mia.broken){ mia.room=anna.room; mia.x=anna.x+CARRY_OFF.x; mia.y=anna.y+CARRY_OFF.y;
+      mia.walking=false; mia.walk=null; mia.walkNext=null; mia.carryFrom=null; }
   }
   S.banner={ text:`第 ${M.rounds+1} 次清醒`, sub:`${S.dur} 秒 · 时间到就自然结算，收获全带走`, t:2.2, max:2.2 };
   if(S.tutorial) tipNow('点一下遥控器',60);   // G04 三步教学第 1 步，箭头仍指遥控器
@@ -2513,6 +2632,8 @@ function roundDown(p){
       floater(o.x,o.y-36,'先按提示点遥控器',COL.sub,1); sfx.deny(); return;
     }
     if(tutSpent()){ floater(o.x,o.y-36,'神念用尽了……',COL.sub,1); sfx.deny(); return; }
+    if(S.lockUntil[roomOf(o.x)]>0 && G.t<S.lockUntil[roomOf(o.x)]){ floater(o.x,o.y-36,'门锁着，够不着',COL.sub,1.0); sfx.deny(); return; }   // G34
+    if(o.stashUntil>0 && G.t<o.stashUntil){ floater(o.x,o.y-36,'他收起来了，够不着',COL.sub,1.0); sfx.deny(); return; }   // G34
     if(o.cool>0){ floater(o.x,o.y-36,'还在晃，缓一下',COL.sub,0.7); sfx.deny(); return; }
     if(o.kind==='lamp'){ lampToggle(o); return; }
     S.drag={o,sx:p.x,sy:p.y,moved:false};
@@ -2529,14 +2650,15 @@ function roundMove(p){
     if(d.moved){
       // R06 反应层 3：道具跟房间绑死——拖不出物件所属的房间，到墙边卡住并飘一句
       const r=C.ROOMS[d.o.room], lo=r.x+24, hi=r.x+r.w-24;
-      d.o.x=clamp(p.x,lo,hi); d.o.y=clamp(p.y,C.WALL_Y+24,632);
+      d.o.x=clamp(p.x,lo,hi); d.o.y=clamp(p.y,C.WALL_Y+24,632); d.o.touched=G.t;   // G35：拖过也算动过
       if(p.x<lo||p.x>hi){
         // G08②：门关着时跨房拖物件被拒；同房间拖动（被墙 clamp）仍是原来的「隔着一堵墙」
         const side=p.x<lo?d.o.room-1:d.o.room+1;
         const gate=doorBetween(d.o.room,side);
-        const closed=gate>=0 && S.door[gate];
+        const locked=gate>=0 && ((S.lockUntil[side]>0&&G.t<S.lockUntil[side]) || (S.lockUntil[d.o.room]>0&&G.t<S.lockUntil[d.o.room]));   // G34
+        const closed=gate>=0 && (S.door[gate]||locked);
         if(!d.wallTip){ d.wallTip=1; d.blockedByDoor=closed;
-          floater(d.o.x,d.o.y-64,closed?'门关着，够不着':'隔着一堵墙，够不着',COL.sub,1.6); }
+          floater(d.o.x,d.o.y-64,locked?'他把门锁上了':(closed?'门关着，够不着':'隔着一堵墙，够不着'),COL.sub,1.6); }
       }else { d.wallTip=0; d.blockedByDoor=false; }
     }
     return;

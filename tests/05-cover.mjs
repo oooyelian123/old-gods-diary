@@ -613,9 +613,10 @@ export default async function (t) {
       if(m.fade>0.05){ vis.add(roomOf(m.x)); if(roomOf(m.x)===1) kitchen++; }
       if(m.walk&&m.walk.phase==='out') outRooms.add(roomOf(m.x)); }
     return {...w,vis:[...vis].sort(),kitchen,outRooms:[...outRooms],t:+t.toFixed(2),endRoom:roomOf(m.x)}; })()`);
-  t.ok(miaWalk.room===0 && miaWalk.out===1.60 && miaWalk.inn===1.60 && miaWalk.exit===894 && miaWalk.enter===426
-       && miaWalk.kitchen===0 && JSON.stringify(miaWalk.outRooms)==='[2]' && JSON.stringify(miaWalk.vis)==='[0,2]' && miaWalk.endRoom===0,
-    'R10-16e 米娅走廊→鱼缸：淡出期间留在走廊（x 894 处淡出），不再穿过厨房（可见帧 0），客厅门口 426 淡入；各 1.6 秒（G26 放慢），room 立即为 0');
+  // G37 起：隔一间房的人先落中间房间再继续，这里改成验「真的走过厨房」
+  t.ok(miaWalk.room===1 && miaWalk.kitchen>0 && JSON.stringify(miaWalk.vis)==='[0,1,2]'
+       && miaWalk.endRoom===0 && miaWalk.t>4.5 && miaWalk.t<5.6,
+    'R10-16e 米娅走廊→鱼缸改走两段：先落厨房（可见 ' + miaWalk.kitchen + ' 帧）、再从厨房进客厅，全程约 5 秒，不再一步横穿');
   const nearestCall=await J(`(()=>{
     resetMeta(); M.rounds=1; M.organs.throat=1; newRound(); setScreen('round');
     S.npcs.forEach(n=>n.blocked=true); S.calledOnce=true;  // G10①⑥ 挡招/叫人来由第24节专测
@@ -669,16 +670,64 @@ export default async function (t) {
       n.guard=0; n.broken=false; const rm=C.ROOMS[target]; castVoice(rm.x+rm.w/2,250);
       const w=n.walk, initial={phase:w.phase,out:C.CALL_FADE_OUT,inn:w.then.dur,room:n.room};
       let elapsed=0; const vis=new Set(); const phases=new Set();
-      while(n.walking&&elapsed<3){phases.add(n.walk.phase);updateRound(0.01);elapsed+=0.01;if(n.fade>0.05) vis.add(roomOf(n.x));}
+      while(n.walking&&elapsed<6){phases.add(n.walk.phase);updateRound(0.01);elapsed+=0.01;if(n.fade>0.05) vis.add(roomOf(n.x));}
       rows.push({id:n.id,source,target,initial,elapsed:+elapsed.toFixed(2),phases:[...phases],vis:[...vis],
         landed:roomOf(n.x),guard:n.guard,spotValid:!!n.def.spots[n.spot]});
     }
     return rows; })()`);
-  t.ok(callRoutes.length===6 && callRoutes.every(r=>r.initial.phase==='approach' && r.initial.room===r.target
-       && r.initial.out===0.5 && r.initial.inn===0.5 && near(r.elapsed,2,0.03)
-       && JSON.stringify(r.phases)==='["approach","out","in"]' && r.landed===r.target && r.guard===1
-       && r.spotValid && r.vis.every(room=>room===r.source||room===r.target)),
-    'G01-17d 六条跨房路线均走2秒（走到门口1秒、淡出0.5、淡入0.5）；无固定站位也能到达，不穿第三间房');
+  // G37 改了设计：隔一间房的人要"逐间走过"，不再淡出淡入直接横穿中间那间。
+  // 每段都沿用"被叫过去"的节奏：跑到门口 1 秒 + 淡出 0.5 + 淡入 0.5 ≈ 2 秒，隔一间就是两段。
+  t.ok(callRoutes.length===6 && callRoutes.every(r=>{
+         const hops=Math.abs(r.source-r.target), lo=Math.min(r.source,r.target), hi=Math.max(r.source,r.target);
+         // phases 是 Set（同名阶段会合并），所以只校验"三种阶段都出现过"
+         return r.initial.out===0.5 && r.initial.inn===0.5
+           && near(r.elapsed,2*hops,0.08) && r.phases.length===3
+           && r.landed===r.target && r.guard===1 && r.spotValid
+           && r.vis.every(room=>room>=lo&&room<=hi);
+       }),
+    'G01-17d 六条跨房路线逐间走过：每段约 2 秒（隔一间 4 秒），只经过起点到终点之间的房间，最终落地正确');
+  const familyCall=await J(`(()=>{
+    const run=(guard2)=>{
+      resetMeta(); M.rounds=2; newRound(); setScreen('round');
+      S.npcs.forEach(n=>{n.blocked=true;n.broken=false;n.guard=0;n.dwell=1e9;n.walking=false;n.walk=null;});
+      S.npcs[0].room=0; S.npcs[0].x=C.ROOMS[0].x+150; S.npcs[0].y=520;
+      S.npcs[1].room=1; S.npcs[1].x=C.ROOMS[1].x+150; S.npcs[1].y=520; S.npcs[1].guard=guard2;
+      S.npcs[2].room=2; S.npcs[2].x=C.ROOMS[2].x+150; S.npcs[2].y=520;
+      const got=callFamily(0,200,520);
+      return {got, walking:S.npcs.filter(n=>n.walking).map(n=>n.id)};
+    };
+    return JSON.stringify({free:run(0), blocked:run(2)});
+  })()`);
+  const fc=JSON.parse(familyCall);
+  t.ok(fc.free.got===2 && fc.free.walking.length===2 && JSON.stringify(fc.free.walking.sort())===JSON.stringify(['anna','mia'])
+       && fc.blocked.got===1 && fc.blocked.walking.length===1 && fc.blocked.walking[0]==='mia',
+    'G37a 「把大家叫来」会真的叫所有人：戒备 0 的两人都动身；戒备 ≥2 的那个人装作没听见、原地不动');
+  const wanderHop=await J(`(()=>{
+    resetMeta(); M.rounds=2; newRound(); setScreen('round');
+    const n=S.npcs[2]; n.blocked=true; n.broken=false; n.guard=0; n.dwell=1e9;
+    n.room=0; n.x=C.ROOMS[0].x+200; n.y=520;
+    const mi=n.def.spots.findIndex(s=>s&&s.room===2);   // 直接去走廊（隔一间）
+    startWalk(n,mi);
+    const chained=!!n.walkNext && n.room===1;            // 先落到厨房，再接着走
+    let el=0,hops=0; const vis=new Set();
+    while(n.walking&&el<7){ if(n.walk&&n.walk.phase==='out') hops=Math.max(hops,1); updateRound(0.01); el+=0.01; if(n.fade>0.05) vis.add(roomOf(n.x)); }
+    return JSON.stringify({chained:chained, landed:roomOf(n.x), vis:Array.from(vis), el:+el.toFixed(1)});
+  })()`);
+  const wh=JSON.parse(wanderHop);
+  t.ok(wh.chained===true && wh.landed===2 && wh.vis.length===3 && wh.el>=3.6,
+    'G37b 自己溜达跨两间房也逐间走：先落厨房再进走廊，中途真的经过中间房间，总时长约 4 秒');
+  const pickWhileWalking=await J(`(()=>{
+    resetMeta(); M.rounds=2; newRound(); setScreen('round');
+    S.npcs.forEach(n=>{n.broken=false;n.hidden=false;n.walking=false;n.guard=0;});
+    S.npcs[0].guard=3; S.npcs[0].walking=true;          // 戒备最高但正在走路
+    const busy=aiPickTarget();
+    S.npcs[0].walking=false;
+    const idle=aiPickTarget();
+    return JSON.stringify({busy:busy&&busy.id, idle:idle&&idle.id});
+  })()`);
+  const pw=JSON.parse(pickWhileWalking);
+  t.ok(pw.busy!=='mike' && pw.idle==='mike',
+    'G38 正在走路的人不接新决策：戒备最高的迈克在走路时不会被选中，站定后才轮到（否则刚被喊动身的人会被改道）');
   const redirectCall=await J(`(()=>{
     resetMeta(); M.rounds=1; newRound(); setScreen('round');
     S.npcs.forEach(n=>n.blocked=true); S.calledOnce=true;  // G10①⑥ 挡招/叫人来由第24节专测
@@ -1324,6 +1373,7 @@ export default async function (t) {
   await g8Setup();
   const g8e = await J(`(()=>{
     const anna=S.npcs.find(n=>n.id==='anna'), mia=S.npcs.find(n=>n.id==='mia');
+    mia.room=anna.room; mia.x=anna.x+80; mia.y=anna.y; mia.walking=false; mia.walk=null;   // G43：抱娃要求先同房
     anna.guard=C.CALL_IGNORE_GUARD;
     for(let i=0;i<5;i++) updateRound(0.1);          // G26：抱起用 0.35 秒滑过去，这里给 0.5 秒
     const carried=anna.carrying, sameRoom=mia.room===anna.room;
@@ -1877,6 +1927,8 @@ export default async function (t) {
 
   // ②③④ 剪影进化：每长出一个器官多一只眼（底眼 2 只 + softEyeSpots 附加），学满 5 只且演出 1.6 秒
   const g16s = await J(`(()=>{
+    const anna0=S.npcs.find(n=>n.id==='anna'), mia0=S.npcs.find(n=>n.id==='mia');
+    mia0.room=anna0.room; mia0.x=anna0.x+80; mia0.y=anna0.y; mia0.walking=false; mia0.walk=null;   // G43：抱娃要求先同房
     const eyes=(f,maxed)=>softEyeSpots(f,maxed).length+2;
     resetMeta(); M.rounds=1; M.ep=10; M.scare=999; openTree();
     M.organs={brain:2,eyes:0,throat:0};
@@ -1944,6 +1996,10 @@ export default async function (t) {
     const to=(n.room+1)%3;
     const si=n.def.spots.findIndex(s=>s.room!==n.room);   // 普通跨房（不是被叫过去）：走 0.9 + 0.9
     startWalk(n,si);
+    // 取一个刚好隔一间的 spot：隔两间现在是逐间走（G37b 单独测），这里只验单段跨房节奏
+    let oneStep=n.def.spots.findIndex(s=>s&&Math.abs(s.room-n.room)===1);
+    if(oneStep<0) oneStep=n.spot;
+    startWalk(n,oneStep);
     const cross={dur:n.walk.dur,then:n.walk.then.dur,phase:n.walk.phase,run:!!n.walk.run};
     const n2=S.npcs.find(q=>q.id==='anna'), to2=(n2.room+1)%3;
     startWalk(n2,-1,{x:C.ROOMS[to2].x+60,y:200,room:to2});
@@ -2041,7 +2097,7 @@ export default async function (t) {
     const words=[],oldText=text; text=(c,s,...rest)=>{words.push(String(s));return oldText(c,s,...rest)};
     try{ drawAiPanel(ctx); }finally{ text=oldText; G.aiPanel=false; }
     M.ai=0; const off=aiPanelOff(); M.ai=1;
-    return {title:words.includes('他们的决定'), rows:words.filter(s=>s.includes('ms')&&s.includes('watch')).length,
+    return {title:words.includes('他们的决定'), rows:words.filter(s=>s.includes('ms')&&s.includes('盯着鱼缸')).length,
       oldest:words.some(s=>s.includes('台词1')), newest:words.some(s=>s.includes('台词6')),
       reason:words.some(s=>s.includes('理由6')), off};
   })()`);
@@ -2053,15 +2109,51 @@ export default async function (t) {
     resetMeta(); newRound(); setScreen('round');
     const n=S.npcs.find(q=>q.id==='mike');
     const before=S.aiLog.length, bad=aiExecute(n,'do_confirm','越权','越权',1), afterBad=S.aiLog.length;
-    const done=AI_ACTIONS.map(a=>aiExecute(n,a,'我来看看','理由',12)&&S.aiLog[S.aiLog.length-1].action===a);
-    for(let i=0;i<25;i++) aiExecute(n,'watch','','',1);
+    const ob0=S.objs.find(o=>o.room===n.room&&o.kind!=='lamp'); if(ob0) ob0.touched=G.t;   // G35：收东西只收动过的
+    // G38b 起：正在走路的人不接新决策（回包可能比出发晚），这里每条动作前先让他站定
+    const done=AI_ACTIONS.map(a=>{ if(ob0&&a==='take_item') ob0.stashUntil=0;
+      n.walking=false; n.walk=null; n.walkNext=null;
+      return aiExecute(n,a,'我来看看','理由',12)&&S.aiLog[S.aiLog.length-1].action===a; });
+    for(let i=0;i<25;i++){ n.walking=false; n.walk=null; n.walkNext=null; aiExecute(n,'watch','','',1); }
     return {list:AI_ACTIONS.slice(), all:done.every(Boolean), bad, before, afterBad,
       cap:S.aiLog.length, capActions:S.aiLog.every(e=>AI_ACTIONS.includes(e.action))};
   })()`);
-  const g17wanted=['cover_tank','guard_child','watch','open_light','call_family','check_room'];
-  t.ok(g17e.list.length===6 && g17wanted.every(a=>g17e.list.includes(a)) && g17e.all
+  const g17wanted=['cover_tank','guard_child','watch','open_light','call_family','check_room','take_item','lock_room'];
+  t.ok(g17e.list.length===8 && g17wanted.every(a=>g17e.list.includes(a)) && g17e.all
        && g17e.bad===false && g17e.afterBad===g17e.before && g17e.cap===20 && g17e.capActions,
-    'G17⑤·白名单：六个动作 ' + g17e.list.join('/') + ' 全部执行；越权动作被拒、日志环形封顶 ' + g17e.cap + ' 条');
+    'G17⑤·白名单：八个动作 ' + g17e.list.join('/') + ' 全部执行；越权动作被拒、日志环形封顶 ' + g17e.cap + ' 条');
+  // ⑥' G33：AI 家人记忆（跨局累计）+ 新动作 take_item / lock_room
+  const g33 = await J(`(()=>{
+    resetMeta(); newRound(); setScreen('round');
+    const m=S.npcs.find(q=>q.id==='mike');
+    m.used={tk:0,illu:0,voice:0}; m.guard=0;
+    scare(m,'tk'); scare(m,'tk'); scare(m,'voice');
+    const mem=JSON.parse(JSON.stringify(M.mem.mike));
+    const snap=aiSnapshot(m), hasMem=!!(snap.memory && snap.memory.tk===2 && snap.memory.voice===1);
+    const n2=S.npcs.find(q=>q.id==='anna');
+    const noTouch=aiExecute(n2,'take_item','收起来了','理由',9) && S.aiLog[S.aiLog.length-1].action==='check_room';
+    // 退回四处查看会让 n2 走起来，这里先把它按回客厅并标记一件道具"被动过"
+    n2.walking=false; n2.walkT=0; n2.room=0; n2.x=C.ROOMS[0].x+140;
+    const ob2=S.objs.find(o=>o.room===0&&o.kind!=='lamp'); if(ob2){ ob2.touched=G.t; ob2.stashUntil=0; }
+    const okTake=aiExecute(n2,'take_item','收起来了','理由',9);
+    const stashed=S.objs.filter(o=>o.room===n2.room && o.kind!=='lamp' && o.stashUntil>0).length;
+    const okLock=aiExecute(n2,'lock_room','锁门','理由',9);
+    const locked=S.lockUntil[n2.room]>G.t;
+    // G33b：锁着的房间，幻觉直接被拦（cd 不消耗），并飘「门锁着」
+    S.cd.illu=0; S.floaters.length=0; castIllu(n2.x, headY(n2)+20);
+    const denied=(S.cd.illu===0) && S.floaters.some(f=>String(f.s||'').indexOf('门锁着')>=0);
+    // G34：收起/锁门必须"到点自动恢复"（原本挂在倒计时 S.time 上，会持续到本局结束）
+    const active=()=>S.objs.filter(o=>o.stashUntil>0&&G.t<o.stashUntil).length;
+    const before=active(); G.t+=9; const after=active();
+    const lockBefore=(S.lockUntil[n2.room]>0&&G.t-9<S.lockUntil[n2.room])?1:0, lockAfter=S.lockUntil[n2.room]>0&&G.t<S.lockUntil[n2.room]?1:0;
+    G.t-=9;
+    return {mem, hasMem, noTouch, okTake, stashed, okLock, locked, denied, expire:{before,after,lockBefore,lockAfter}, cn:!!AI_ACTION_CN.take_item};
+  })()`);
+  t.ok(g33.mem.tk===2 && g33.mem.voice===1 && g33.hasMem && g33.noTouch && g33.okTake && g33.stashed>=1 && g33.okLock && g33.locked && g33.denied && g33.cn && g33.expire.before>=1 && g33.expire.after===0 && g33.expire.lockBefore===1 && g33.expire.lockAfter===0,
+    'G33·家人记忆与新动作：记下念力 '+g33.mem.tk+' / 声音 '+g33.mem.voice+'，快照带 memory；收东西 '+g33.stashed
+    +' 件（没动过时退回四处查看 '+(g33.noTouch?'是':'否')+'）、锁门 '+(g33.locked?'生效':'未生效')+'、锁着的房间幻觉被拦 '+(g33.denied?'是':'否')
+    +'、收起 8 秒后恢复 '+(g33.expire.after===0?'是':'否')+'、锁门 6 秒后恢复 '+(g33.expire.lockAfter===0?'是':'否')+'；面板有中文动作名');
+
   // ⑥ 教学局（第 1 局）不发决策请求：首分钟是脚本化的，AI 不能插手
   const g17f = await J(`(()=>{
     const real=fetch; let n=0; window.fetch=(...a)=>{n++; return new Promise(()=>{});};
@@ -2166,6 +2258,49 @@ export default async function (t) {
   t.ok(!/还不信|旁边有人|还没长出来|没用了/.test(whyQuiet.txt),
     '审计⑥时机：只随手点一下时不出解释（两招都用过才解释）：' + whyQuiet.txt);
 
+
+  // G42：开灯说话算话——台词说全开就全开，只说一间就只亮一间
+  const lampAll = await J(`(()=>{
+    resetMeta(); M.rounds=3; newRound(); setScreen('round');
+    S.lit=[false,false,false];
+    const a=S.npcs.find(n=>n.id==='anna'); a.walking=false; a.walk=null; a.room=1;
+    aiExecute(a,'open_light','灯全打开。','想看清',10);
+    return {lit:S.lit.slice()};
+  })()`);
+  t.ok(lampAll.lit.every(Boolean), 'G42 台词说「全打开」时三间都亮：' + JSON.stringify(lampAll.lit));
+
+  const lampOne = await J(`(()=>{
+    resetMeta(); M.rounds=3; newRound(); setScreen('round');
+    S.lit=[false,false,false];
+    const a=S.npcs.find(n=>n.id==='anna'); a.walking=false; a.walk=null; a.room=1;
+    aiExecute(a,'open_light','把厨房的灯开着。','想看清',10);
+    return {lit:S.lit.slice(), room:a.room};
+  })()`);
+  t.ok(lampOne.lit[1] && !lampOne.lit[0] && !lampOne.lit[2],
+    'G42b 只说自己这间就只亮这一间：' + JSON.stringify(lampOne.lit));
+
+  // G43：抱娃必须先同房；不同房时安娜走过去，米娅不会被瞬移
+  const holdFar = await J(`(()=>{
+    resetMeta(); M.rounds=3; newRound(); setScreen('round');
+    const a=S.npcs.find(n=>n.id==='anna'), m=S.npcs.find(n=>n.id==='mia');
+    a.walking=false; a.walk=null; a.carrying=false; m.broken=false; a.broken=false;
+    a.room=0; a.x=300; m.room=2; m.x=1000; m.y=520; S.holdT=0; S.holdSaid=false; S.carrySaid=false;
+    aiExecute(a,'guard_child','抱住她。','先护住',10);
+    return {miaRoom:m.room, annaWalking:a.walking, holdT:S.holdT};
+  })()`);
+  t.ok(holdFar.miaRoom===2 && holdFar.annaWalking && holdFar.holdT>0,
+    'G43 不同房时安娜先走过去、米娅不瞬移：' + JSON.stringify(holdFar));
+
+  // G44：check_room 一定换房
+  const crossOnly = await J(`(()=>{
+    resetMeta(); M.rounds=3; newRound(); setScreen('round');
+    const m=S.npcs.find(n=>n.id==='mike'); m.spot=0; m.room=m.def.spots[0].room;
+    const out=[];
+    for(let k=0;k<20;k++){ const idx=pickSpotCross(m); out.push(m.def.spots[idx].room); }
+    return {rooms:Array.from(new Set(out)), cur:m.room};
+  })()`);
+  t.ok(crossOnly.rooms.length && crossOnly.rooms.every(r=>r!==crossOnly.cur),
+    'G44 check_room 每次都换到别的房间：' + JSON.stringify(crossOnly));
 
 
 }
